@@ -1,0 +1,131 @@
+Traceback (most recent call last):
+  File "/usr/local/python/3.12.1/lib/python3.12/site-packages/jupyter_cache/executors/utils.py", line 58, in single_nb_execution
+    executenb(
+  File "/home/codespace/.local/lib/python3.12/site-packages/nbclient/client.py", line 1323, in execute
+    return NotebookClient(nb=nb, resources=resources, km=km, **kwargs).execute()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/codespace/.local/lib/python3.12/site-packages/jupyter_core/utils/__init__.py", line 165, in wrapped
+    return loop.run_until_complete(inner)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python/3.12.1/lib/python3.12/asyncio/base_events.py", line 684, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/home/codespace/.local/lib/python3.12/site-packages/nbclient/client.py", line 709, in async_execute
+    await self.async_execute_cell(
+  File "/home/codespace/.local/lib/python3.12/site-packages/nbclient/client.py", line 1062, in async_execute_cell
+    await self._check_raise_for_error(cell, cell_index, exec_reply)
+  File "/home/codespace/.local/lib/python3.12/site-packages/nbclient/client.py", line 918, in _check_raise_for_error
+    raise CellExecutionError.from_cell_and_msg(cell, exec_reply_content)
+nbclient.exceptions.CellExecutionError: An error occurred while executing the following cell:
+------------------
+import cv2
+import numpy as np
+from scipy.stats import skew
+from skimage.feature import graycomatrix, local_binary_pattern
+
+def baca_citra(path):
+    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return img
+
+def preprocessing(img_bgr):
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    return cv2.resize(rgb, UKURAN, interpolation=cv2.INTER_AREA)
+
+def augmentasi(rgb):
+    h, w = rgb.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), 15, 1.0)
+    return [("baseline", rgb),
+            ("rotate_15", cv2.warpAffine(rgb, M, (w, h), borderMode=cv2.BORDER_REFLECT)),
+            ("flip_horizontal", cv2.flip(rgb, 1)),
+            ("adjust_brightness", cv2.convertScaleAbs(rgb, alpha=1.15, beta=15))]
+
+def ke_gray(rgb):
+    r, g, b = [rgb[:, :, i].astype(np.float64) for i in range(3)]
+    return np.clip(np.round(0.299 * r + 0.587 * g + 0.114 * b), 0, 255).astype(np.uint8)
+
+def momen(citra, nama):
+    f = {}
+    for stat, fungsi in [("mean", np.mean), ("std", np.std), ("skew", lambda x: skew(x.ravel()))]:
+        for i, k in enumerate(nama):
+            f[f"{stat}_{k}"] = float(fungsi(citra[:, :, i].astype(np.float64)))
+    return f
+
+def fitur_glcm(gray):
+    P = graycomatrix(gray, distances=[1], angles=[0], levels=256, symmetric=False, normed=True)[:, :, 0, 0]
+    i, j = np.indices(P.shape)
+    nz = P[P > 0]
+    mu_i, mu_j = np.sum(i * P), np.sum(j * P)
+    sd_i, sd_j = np.sqrt(np.sum((i - mu_i) ** 2 * P)), np.sqrt(np.sum((j - mu_j) ** 2 * P))
+    return {"energi": np.sum(P ** 2), "entropi": -np.sum(nz * np.log2(nz)),
+            "kontras": np.sum((i - j) ** 2 * P),
+            "korelasi": 1.0 if sd_i * sd_j == 0 else np.sum((i - mu_i) * (j - mu_j) * P) / (sd_i * sd_j),
+            "homogenitas": np.sum(P / (1 + np.abs(i - j)))}
+
+ORB = cv2.ORB_create(nfeatures=500)
+
+def ekstrak_fitur(rgb):
+    """53 fitur dari satu citra RGB 256x256."""
+    gray = ke_gray(rgb)
+    f = {**momen(rgb, "rgb"), **fitur_glcm(gray), **momen(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), "hsv")}
+
+    # Tepi
+    canny = cv2.Canny(gray, 50, 150)
+    gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    f.update({"edge_density": (canny > 0).mean(), "sobel_mean": mag.mean(), "sobel_std": mag.std(),
+              "laplacian_var": cv2.Laplacian(gray, cv2.CV_64F).var()})
+
+    # Kontur & bentuk
+    kontur, _ = cv2.findContours(canny, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    luas = np.array([cv2.contourArea(c) for c in kontur])
+    besar = [c for c, a in zip(kontur, luas) if a > 10]
+    solid = [cv2.contourArea(c) / cv2.contourArea(cv2.convexHull(c)) for c in besar if cv2.contourArea(cv2.convexHull(c)) > 0]
+    hu = cv2.HuMoments(cv2.moments(canny, binaryImage=True)).ravel()
+    f.update({"num_contours": len(kontur),
+              "contour_area_mean": luas[luas > 10].mean() if besar else 0.0,
+              "contour_area_std": luas[luas > 10].std() if besar else 0.0,
+              "contour_solidity": np.mean(solid) if solid else 0.0,
+              "hu_1": -np.sign(hu[0]) * np.log10(abs(hu[0]) + 1e-15),
+              "hu_2": -np.sign(hu[1]) * np.log10(abs(hu[1]) + 1e-15)})
+
+    # Orientasi gradien
+    hist, _ = np.histogram(np.degrees(np.arctan2(gy, gx)) % 180, bins=8, range=(0, 180), weights=mag)
+    h = hist / hist.sum() if hist.sum() > 0 else np.zeros(8)
+    f.update({f"orient_bin{k}": v for k, v in enumerate(h)})
+    f["orient_entropi"] = -np.sum(h[h > 0] * np.log2(h[h > 0]))
+    f["orient_ortho"] = h[[0, 3, 4, 7]].sum()
+
+    # Pita spasial
+    t = canny > 0
+    s = gray.shape[0] // 3
+    atas, tengah, bawah = t[:s].mean(), t[s:2 * s].mean(), t[2 * s:].mean()
+    f.update({"band_atas": atas, "band_tengah": tengah, "band_bawah": bawah,
+              "rasio_bawah_atas": bawah / (atas + 1e-6), "rasio_tengah_atas": tengah / (atas + 1e-6)})
+
+    # ORB
+    titik = ORB.detect(gray, None)
+    n_bawah = sum(1 for p in titik if p.pt[1] >= 2 * gray.shape[0] / 3)
+    f.update({"orb_total": len(titik), "orb_bawah": n_bawah,
+              "orb_rasio_bawah": n_bawah / len(titik) if titik else 0.0})
+
+    # LBP
+    lbp = local_binary_pattern(gray, P=8, R=1, method="uniform")
+    f.update({"lbp_mean": lbp.mean(), "lbp_std": lbp.std()})
+    return {k: float(v) for k, v in f.items()}
+
+print("Jumlah fitur per citra:", len(ekstrak_fitur(np.zeros((256, 256, 3), dtype=np.uint8) + 128)))
+------------------
+
+
+[31m---------------------------------------------------------------------------[39m
+[31mModuleNotFoundError[39m                       Traceback (most recent call last)
+[36mCell[39m[36m [39m[32mIn[2][39m[32m, line 1[39m
+[32m----> [39m[32m1[39m [38;5;28;01mimport[39;00m[38;5;250m [39m[34;01mcv2[39;00m
+[32m      2[39m [38;5;28;01mimport[39;00m[38;5;250m [39m[34;01mnumpy[39;00m[38;5;250m [39m[38;5;28;01mas[39;00m[38;5;250m [39m[34;01mnp[39;00m
+[32m      3[39m [38;5;28;01mfrom[39;00m[38;5;250m [39m[34;01mscipy[39;00m[34;01m.[39;00m[34;01mstats[39;00m[38;5;250m [39m[38;5;28;01mimport[39;00m skew
+
+[31mModuleNotFoundError[39m: No module named 'cv2'
+
